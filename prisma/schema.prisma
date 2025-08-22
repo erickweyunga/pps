@@ -1,0 +1,606 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// TENANT & AUTH LAYER
+// ===========================================================================
+
+model Organization {
+  id       String    @id @default(cuid())
+  name     String
+  slug     String    @unique
+  status   OrgStatus @default(ACTIVE)
+  timezone String    @default("UTC")
+  currency String    @default("USD") // Default currency
+
+  // Compliance settings
+  kycRequired    Boolean @default(true)
+  maxDailyVolume BigInt? // In minor units
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  apiKeys             ApiKey[]
+  customers           Customer[]
+  wallets             Wallet[]
+  ledgerAccounts      LedgerAccount[]
+  ledgerTransactions  LedgerTransaction[]
+  ledgerEntries       LedgerEntry[]
+  holds               Hold[]
+  idempotencyKeys     IdempotencyKey[]
+  providerEvents      ProviderEvent[]
+  webhookEndpoints    WebhookEndpoint[]
+  webhookAttempts     WebhookAttempt[]
+  reconciliationItems ReconciliationItem[]
+  auditLogs           AuditLog[]
+
+  @@map("organizations")
+}
+
+model ApiKey {
+  id      String   @id @default(cuid())
+  orgId   String
+  name    String
+  keyHash String   @unique // Argon2id hash of the key
+  prefix  String // First 8 chars for display (sk_live_12345678...)
+  scope   String[] // ["read", "write", "admin"]
+
+  // Security
+  ipAllowlist String[]  @default([])
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+
+  // Status
+  status ApiKeyStatus @default(ACTIVE)
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([keyHash])
+  @@index([prefix])
+  @@map("api_keys")
+}
+
+// ============================================================================
+// CUSTOMER MANAGEMENT
+// ============================================================================
+
+model Customer {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Identity
+  email      String?
+  phone      String?
+  externalId String? // Customer's ID in merchant system
+
+  // KYC
+  kycLevel  Int       @default(0) // 0-3
+  kycStatus KycStatus @default(PENDING)
+
+  // Status
+  status CustomerStatus @default(ACTIVE)
+
+  // Personal Info (encrypted)
+  firstName   String?
+  lastName    String?
+  dateOfBirth DateTime?
+
+  // Address (encrypted)
+  addressLine1 String?
+  addressLine2 String?
+  city         String?
+  state        String?
+  country      String?
+  postalCode   String?
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  wallets      Wallet[]
+
+  @@unique([orgId, email])
+  @@unique([orgId, phone])
+  @@unique([orgId, externalId])
+  @@index([orgId])
+  @@index([kycLevel])
+  @@map("customers")
+}
+
+// ============================================================================
+// WALLET LAYER
+// ============================================================================
+
+model Wallet {
+  id         String @id @default(cuid())
+  orgId      String
+  customerId String
+  currency   String // ISO 4217 (USD, TZS, KES, etc.)
+
+  // Cached balances (in minor units - cents, cents, cents)
+  available BigInt @default(0) // Available for spending
+  pending   BigInt @default(0) // Held/pending amounts
+
+  // Limits (in minor units)
+  dailyLimit   BigInt?
+  monthlyLimit BigInt?
+
+  // Status
+  status WalletStatus @default(ACTIVE)
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization  Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  ledgerAccount LedgerAccount?
+  holds         Hold[]
+
+  @@unique([orgId, customerId, currency])
+  @@index([orgId])
+  @@index([customerId])
+  @@index([currency])
+  @@map("wallets")
+}
+
+model Hold {
+  id       String @id @default(cuid())
+  orgId    String
+  walletId String
+
+  // Hold details
+  amount BigInt // Amount in minor units
+  reason String // "transfer", "payout", "compliance_review"
+
+  // References
+  referenceType String? // "transfer", "payout", etc.
+  referenceId   String? // ID of the related transaction
+
+  // Expiry
+  expiresAt DateTime?
+
+  // Status
+  status HoldStatus @default(ACTIVE)
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  wallet       Wallet       @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([walletId])
+  @@index([expiresAt])
+  @@map("holds")
+}
+
+// ============================================================================
+// DOUBLE-ENTRY LEDGER SYSTEM
+// ============================================================================
+
+model LedgerAccount {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Account details
+  code     String // "1010:SAF:USD", "2001:LIAB:wallet_123"
+  name     String // "Safeguarding Account USD", "Customer Liability"
+  type     AccountType // ASSET, LIABILITY, INCOME, EXPENSE
+  currency String // ISO 4217
+
+  // Wallet linkage (for liability accounts)
+  walletId String? @unique
+
+  // Status
+  status AccountStatus @default(ACTIVE)
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  wallet       Wallet?       @relation(fields: [walletId], references: [id])
+  entries      LedgerEntry[]
+
+  @@unique([orgId, code])
+  @@index([orgId])
+  @@index([currency])
+  @@index([walletId])
+  @@map("ledger_accounts")
+}
+
+model LedgerTransaction {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Transaction details
+  type        String // "topup", "transfer", "payout", "fee", "adjustment"
+  description String?
+
+  // Idempotency
+  uniqueKey String? // External reference or idempotency key
+
+  // Status
+  status TransactionStatus @default(POSTED)
+
+  // References
+  referenceType String? // "transfer", "topup", "payout"
+  referenceId   String? // Related entity ID
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  entries      LedgerEntry[]
+
+  @@unique([orgId, uniqueKey])
+  @@index([orgId])
+  @@index([type])
+  @@index([referenceType, referenceId])
+  @@index([createdAt])
+  @@map("ledger_transactions")
+}
+
+model LedgerEntry {
+  id            String @id @default(cuid())
+  orgId         String
+  transactionId String
+  accountId     String
+
+  // Entry details
+  amount      BigInt // Positive = Debit, Negative = Credit (in minor units)
+  description String?
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  // Relations
+  organization Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  transaction  LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  account      LedgerAccount     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([transactionId])
+  @@index([accountId])
+  @@index([createdAt])
+  @@map("ledger_entries")
+}
+
+// ============================================================================
+// PROVIDER INTEGRATION & EVENTS
+// ============================================================================
+
+model ProviderEvent {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Provider details
+  provider  String // "mpesa", "airtel", "tigo", "bank_abc"
+  eventType String // "payment_received", "payment_sent", "status_update"
+
+  // External reference
+  externalRef String // Provider's transaction ID
+  dedupeKey   String // For deduplication (provider + external_ref)
+
+  // Event data
+  payload Json // Raw provider payload
+
+  // Processing status
+  status      ProviderEventStatus @default(PENDING)
+  processedAt DateTime?
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([dedupeKey])
+  @@index([orgId])
+  @@index([provider])
+  @@index([externalRef])
+  @@map("provider_events")
+}
+
+// ============================================================================
+// IDEMPOTENCY & SAFETY
+// ============================================================================
+
+model IdempotencyKey {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Idempotency details
+  key         String // Client-provided idempotency key
+  requestHash String // Hash of request body for validation
+
+  // Result
+  transactionId String? // Related ledger transaction
+  responseData  Json? // Cached response
+
+  // Expiry
+  expiresAt DateTime
+
+  // Metadata
+  createdAt DateTime @default(now())
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, key])
+  @@index([orgId])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
+}
+
+// ============================================================================
+// WEBHOOK SYSTEM
+// ============================================================================
+
+model WebhookEndpoint {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Endpoint details
+  url    String
+  secret String // For HMAC signature
+
+  // Event filtering
+  events String[] // ["ledger.transaction.posted", "wallet.balance.updated"]
+
+  // Status
+  status WebhookStatus @default(ACTIVE)
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  attempts     WebhookAttempt[]
+
+  @@index([orgId])
+  @@map("webhook_endpoints")
+}
+
+model WebhookAttempt {
+  id         String @id @default(cuid())
+  orgId      String
+  endpointId String
+
+  // Event details
+  eventType String
+  eventData Json
+
+  // Attempt details
+  attemptNumber Int     @default(1)
+  httpStatus    Int?
+  responseBody  String?
+  errorMessage  String?
+
+  // Status
+  status WebhookAttemptStatus @default(PENDING)
+
+  // Timing
+  scheduledAt DateTime  @default(now())
+  attemptedAt DateTime?
+  succeededAt DateTime?
+
+  // Metadata
+  createdAt DateTime @default(now())
+
+  // Relations
+  organization Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  endpoint     WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([endpointId])
+  @@index([scheduledAt])
+  @@map("webhook_attempts")
+}
+
+// ============================================================================
+// RECONCILIATION & COMPLIANCE
+// ============================================================================
+
+model ReconciliationItem {
+  id    String @id @default(cuid())
+  orgId String
+
+  // External source
+  provider    String // "mpesa", "bank_abc"
+  externalRef String // External transaction reference
+
+  // Transaction details
+  amount      BigInt // In minor units
+  currency    String
+  date        DateTime
+  description String?
+
+  // Matching
+  matchedTransactionId String?
+  matchedAt            DateTime?
+  matchedBy            String? // User ID who matched
+
+  // Status
+  status ReconciliationStatus @default(UNMATCHED)
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([provider])
+  @@index([date])
+  @@index([externalRef])
+  @@map("reconciliation_items")
+}
+
+// ============================================================================
+// AUDIT & COMPLIANCE
+// ============================================================================
+
+model AuditLog {
+  id    String @id @default(cuid())
+  orgId String
+
+  // Action details
+  action    String // "ledger.post", "wallet.create", "transfer.execute"
+  actor     String // API key ID or user ID
+  actorType String // "api_key", "user", "system"
+
+  // Target
+  resourceType String // "wallet", "transaction", "customer"
+  resourceId   String // ID of the affected resource
+
+  // Changes
+  oldValues Json? // Previous state
+  newValues Json? // New state
+
+  // Context
+  ipAddress String?
+  userAgent String?
+  requestId String?
+
+  // Metadata
+  metadata  Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  // Relations
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([action])
+  @@index([actor])
+  @@index([resourceType, resourceId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum OrgStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum ApiKeyStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+enum CustomerStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum KycStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REVIEW_REQUIRED
+}
+
+enum WalletStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum HoldStatus {
+  ACTIVE
+  RELEASED
+  EXPIRED
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  INCOME
+  EXPENSE
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum TransactionStatus {
+  PENDING
+  POSTED
+  FAILED
+  REVERSED
+}
+
+enum ProviderEventStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum WebhookStatus {
+  ACTIVE
+  PAUSED
+  DISABLED
+}
+
+enum WebhookAttemptStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  ABANDONED
+}
+
+enum ReconciliationStatus {
+  UNMATCHED
+  MATCHED
+  DISPUTED
+  RESOLVED
+}
